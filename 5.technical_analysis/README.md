@@ -29,6 +29,10 @@ the notebook; set `RECOMPUTE = True` inside the notebook only when the underlyin
 re-produces the IOU, volume-ratio, and normalized-volume figures without touching the raw masks or
 Python at all — use it to iterate on figure styling/publication-ready plots.
 
+The raw NF0037 data has the merged image in place of the first Mito slice.
+Run `fix_zstep_mito_first_slice.ipynb` after `preprocess_zslice_experiments.ipynb` to put the correct slice into the z-stacks.
+All channels of NF0055 `G5-1-0` are blank, so `4c.image_based_profiles_zstep` does not use it.
+
 ### Table of z-step sizes tested
 
 | patient         | well-fov | z-step size (um) | anisotropy factor | raw                           | segmentation 1                     | segmentation 2                                         |
@@ -90,3 +94,22 @@ by both `compare_z_slice_number_segmentations.ipynb` (Python) and
 Overall, the step-size difference has a fairly small effect on the segmentation results by these metrics: IOU against the 0.1 um reference stays high across most compartments and step sizes, but both IOU and volume show increasing sensitivity as the step size gets coarser (i.e. 1 um differs more from the 0.1 um reference than 0.2 um does), and that sensitivity is not uniform across compartments.
 Volume shifts are observed across step sizes, indicating that the segmented volume is sensitive to z-stack resolution to some degree, and the IOU scores confirm that segmentation accuracy itself (not just the resulting volume) can be affected by the z-step size used at acquisition.
 See the figures above, or the cached tables in `processed_data/`, for the per-compartment/per-patient breakdown and which comparisons are statistically significant.
+
+### Profiles
+
+`compare_zstep_profiles.ipynb` compares the image-based profiles between z-step sizes, with 0.1 um as the reference.
+It reads the output of `4c.image_based_profiles_zstep`, so run that module first.
+Figures are in `figures/zstep_profile_comparison/`:
+
+- **`object_profile_similarity.png`**: similarity of each cell and organoid to its own 0.1 um profile.
+- **`feature_rank_agreement.png`**: how well each feature type keeps the ranking of the cells.
+- **`feature_shift.png`**: how far each feature type shifts before normalization.
+- **`treatment_difference_agreement.png`**: agreement of the NF0055 Rapamycin vs. DMSO difference with 0.1 um.
+- **`single_cell_umap.png`**: UMAP of the single cells, colored by z-step size.
+
+With the same masks at every z-step, intensity, colocalization, and size and shape features change little up to 1 um.
+Texture and granularity features change the most, and they already change at 0.2 um.
+
+Part of the texture change comes from the feature calculation, not from the z-step size itself.
+ZEDProfiler interpolates each object along z to get equal voxel spacing, but the 0.1 um data does not need this.
+In a check of one texture feature (in-plane DNA entropy, 40 nuclei in NF0037 F4-2), the 0.2 um shift was 2.5 standard deviations with interpolation and 0.0 without it.

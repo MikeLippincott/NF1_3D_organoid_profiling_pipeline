@@ -1,0 +1,412 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+# # 3. Organoid–Cell Relationship
+#
+# ## Purpose
+# Assign each single cell to its parent organoid by bounding-box containment, count the cells
+# in each organoid, and classify the cells into concentric shells around the organoid centroid.
+# Runs once per well-FOV.
+#
+# Copied from `4.processing_image_based_profiles`, without the deep-learning profiles.
+#
+# ## Inputs
+# `0.converted_profiles/{well_fov}/` from step 2a: `sc_profiles_*.parquet`, `organoid_profiles_*.parquet`
+#
+# ## Outputs
+# `1.related_profiles/{well_fov}/`: `sc_profiles_*_related.parquet`, `organoid_profiles_*_related.parquet`
+#
+# ## Notes
+# - If organoid bounding boxes overlap, a cell goes to the first one that contains it.
+# - `ParentOrganoid` is -1 for a cell with no organoid.
+# - Positions are in voxels, so shells and distances are not comparable between z-steps. Step 6
+#   makes them metadata, so they are not used as features.
+
+# In[ ]:
+
+
+import os
+import pathlib
+
+import pandas as pd
+from image_analysis_3D.featurization_utils.feature_writing_utils import (
+    format_morphology_feature_name,
+)
+from image_analysis_3D.featurization_utils.neighbors_utils import (
+    classify_cells_into_shells,
+    euclidean_distance_from_centroid,
+    mahalanobis_distance_from_centroid,
+)
+from image_analysis_3D.file_utils.arg_parsing_utils import parse_args
+from image_analysis_3D.file_utils.notebook_init_utils import (
+    bandicoot_check,
+    init_notebook,
+)
+from tqdm import tqdm
+
+root_dir, in_notebook = init_notebook()
+
+profile_base_dir = bandicoot_check(
+    pathlib.Path(os.path.expanduser("~/mnt/bandicoot")).resolve(), root_dir
+)
+
+# In[ ]:
+
+
+if not in_notebook:
+    args = parse_args()
+    well_fov = args["well_fov"]
+    patient = args["patient"]
+    image_based_profiles_subparent_name = args["image_based_profiles_subparent_name"]
+
+else:
+    patient = "NF0037_T1-Z-0.5"
+    well_fov = "F4-2"
+    image_based_profiles_subparent_name = "image_based_profiles_native"
+
+
+# ### Pathing
+
+# In[ ]:
+
+
+# input paths
+sc_profile_handcrafted_path = pathlib.Path(
+    f"{profile_base_dir}/data/{patient}/{image_based_profiles_subparent_name}/0.converted_profiles/{well_fov}/sc_profiles_{well_fov}.parquet"
+).resolve(strict=True)
+organoid_profile_handcrafted_path = pathlib.Path(
+    f"{profile_base_dir}/data/{patient}/{image_based_profiles_subparent_name}/0.converted_profiles/{well_fov}/organoid_profiles_{well_fov}.parquet"
+).resolve(strict=True)
+
+# output paths
+sc_profile_handcrafted_output_path = pathlib.Path(
+    f"{profile_base_dir}/data/{patient}/{image_based_profiles_subparent_name}/1.related_profiles/{well_fov}/sc_profiles_{well_fov}_related.parquet"
+).resolve()
+organoid_profile_handcrafted_output_path = pathlib.Path(
+    f"{profile_base_dir}/data/{patient}/{image_based_profiles_subparent_name}/1.related_profiles/{well_fov}/organoid_profiles_{well_fov}_related.parquet"
+).resolve()
+sc_profile_handcrafted_output_path.parent.mkdir(parents=True, exist_ok=True)
+
+# In[ ]:
+
+
+sc_profile_df = pd.read_parquet(sc_profile_handcrafted_path)
+organoid_profile_df = pd.read_parquet(organoid_profile_handcrafted_path)
+
+# ZEDProfiler calls the object identifier Metadata_Object_ObjectID
+for _df in (sc_profile_df, organoid_profile_df):
+    _df.rename(columns={"Metadata_Object_ObjectID": "object_id"}, inplace=True)
+
+# every row belongs to this well-FOV
+sc_profile_df["image_set"] = well_fov
+
+print(f"Single-cell profile shape: {sc_profile_df.shape}")
+print(f"Organoid profile shape: {organoid_profile_df.shape}")
+
+# In[ ]:
+
+
+x_y_z_sc_colnames = [
+    x
+    for x in sc_profile_df.columns
+    # "area": CellProfiler-era naming (*_AreaSizeShape_*). "volumesizeshape":
+    # ZEDProfiler's own naming (*_VolumeSizeShape_*) for the same measurement
+    # family -- accepted directly so ZEDProfiler-sourced data needs no
+    # column renaming to work with this notebook.
+    if ("area" in x.lower() or "volumesizeshape" in x.lower())
+    and "center" in x.lower()
+    and "nuclei" in x.lower()
+]
+x_y_z_sc_colnames
+
+# In[ ]:
+
+
+organoid_bbox_colnames = [
+    x
+    for x in organoid_profile_df.columns
+    # "area" (CellProfiler) or "volumesizeshape" (ZEDProfiler) -- see the
+    # x_y_z_sc_colnames cell above for why both are accepted.
+    if ("area" in x.lower() or "volumesizeshape" in x.lower())
+    and ("min" in x.lower() or "max" in x.lower())
+]
+organoid_bbox_colnames = sorted(organoid_bbox_colnames)
+
+# When sorted alphabetically, the bbox column names fall in this order:
+#   [0] = *MaxX, [1] = *MaxY, [2] = *MaxZ, [3] = *MinX, [4] = *MinY, [5] = *MinZ
+# This ordering is assumed in the bbox tuple construction below. Holds
+# regardless of whether the matched family is AreaSizeShape or
+# VolumeSizeShape: the family name prefix is identical across all six
+# candidates, so sort order is determined only by the trailing Max/Min +
+# axis letter.
+
+# In[ ]:
+
+
+# Initialize ParentOrganoid to -1 (sentinel for unassigned cells).
+sc_profile_df["ParentOrganoid"] = -1
+
+# Extract single-cell centroids as numpy array for faster access
+sc_centroids = sc_profile_df[x_y_z_sc_colnames].values  # (N_cells, 3) array
+
+# reshape the centroids to be in z,y,x order for easier comparison with bbox
+sc_centroids = sc_centroids[:, [2, 1, 0]]
+
+# Loop through organoids with progress bar
+for organoid_index, organoid_row in tqdm(
+    organoid_profile_df.iterrows(),
+    total=len(organoid_profile_df),
+    desc="Assigning cells to organoids",
+):
+    # Build the bbox tuple using the sorted column order documented in the cell above:
+    # sorted alphabetically gives [MaxX, MaxY, MaxZ, MinX, MinY, MinZ]
+    # so indices [5]=MinZ, [4]=MinY, [3]=MinX, [2]=MaxZ, [1]=MaxY, [0]=MaxX.
+    organoid_bbox = (
+        organoid_row[organoid_bbox_colnames[5]],  # z_min
+        organoid_row[organoid_bbox_colnames[4]],  # y_min
+        organoid_row[organoid_bbox_colnames[3]],  # x_min
+        organoid_row[organoid_bbox_colnames[2]],  # z_max
+        organoid_row[organoid_bbox_colnames[1]],  # y_max
+        organoid_row[organoid_bbox_colnames[0]],  # x_max
+    )
+
+    z_min, y_min, x_min, z_max, y_max, x_max = organoid_bbox
+
+    # Vectorized bbox check - much faster!
+    mask = (
+        (sc_centroids[:, 0] >= z_min)  # z
+        & (sc_centroids[:, 0] <= z_max)  # z
+        & (sc_centroids[:, 1] >= y_min)
+        & (sc_centroids[:, 1] <= y_max)
+        & (sc_centroids[:, 2] >= x_min)
+        & (sc_centroids[:, 2] <= x_max)
+    )
+
+    # First-match-wins: if organoid bboxes overlap, a cell is assigned to the first
+    # organoid whose bbox contains it and is never reassigned to a later one.
+    # Both masks are NumPy arrays (positional) to avoid pandas index misalignment.
+    unassigned_mask = sc_profile_df["ParentOrganoid"].values == -1
+    final_mask = mask & unassigned_mask
+
+    # Assign parent organoid to matching cells
+    sc_profile_df.loc[sc_profile_df.index[final_mask], "ParentOrganoid"] = organoid_row[
+        "object_id"
+    ]
+
+print(f"Assigned {(sc_profile_df['ParentOrganoid'] != -1).sum()} cells to organoids")
+print(f"Unassigned cells: {(sc_profile_df['ParentOrganoid'] == -1).sum()}")
+
+
+# ### Add single-cell counts for each organoid
+
+# In[ ]:
+
+
+organoid_sc_counts = (
+    sc_profile_df["ParentOrganoid"]
+    .value_counts()
+    .to_frame(name="OrganoidSingleCellCount")
+    .reset_index()
+)
+# merge the organoid profile with the single-cell counts
+organoid_profile_df = pd.merge(
+    organoid_profile_df,
+    organoid_sc_counts,
+    left_on="object_id",
+    right_on="ParentOrganoid",
+    how="left",
+).drop(columns=["ParentOrganoid"])
+sc_count = organoid_profile_df.pop("OrganoidSingleCellCount")
+organoid_profile_df.insert(2, "OrganoidSingleCellCount", sc_count)
+
+
+# ### Empty dataframe fallbacks
+#
+# If either the organoid or SC profile is empty for this well-FOV, a placeholder row
+# is inserted so that downstream merges always find consistent columns.
+
+# In[ ]:
+
+
+# replace NaN with 0 for organoids that have no assigned cells
+organoid_profile_df["OrganoidSingleCellCount"] = (
+    organoid_profile_df["OrganoidSingleCellCount"].fillna(0).astype(int)
+)
+organoid_profile_df.head()
+
+# In[ ]:
+
+
+if organoid_profile_df.empty:
+    # Write the empty DataFrame as-is. Parquet preserves schema (columns) even with
+    # zero rows, so downstream union_by_name in 5.combining_profiles handles this
+    # correctly. A fake zero-filled row was previously inserted here but produced
+    # object_id=0 (the background label), creating a spurious organoid row that
+    # propagated through all downstream stages.
+    pass
+
+# In[ ]:
+
+
+print(f"Single-cell profile shape: {sc_profile_df.shape}")
+
+# In[ ]:
+
+
+if sc_profile_df.empty:
+    # add a row with Na values
+    sc_profile_df.loc[len(sc_profile_df)] = [None] * len(sc_profile_df.columns)
+    sc_profile_df["image_set"] = well_fov
+
+
+# ## Get single cell and organoid relationships and spatial distributions
+
+# In[ ]:
+
+
+x_y_z_organoid_centroid_colnames = [
+    x
+    for x in organoid_profile_df.columns
+    # "area" (CellProfiler) or "volumesizeshape" (ZEDProfiler) -- see the
+    # x_y_z_sc_colnames cell above for why both are accepted.
+    if ("area" in x.lower() or "volumesizeshape" in x.lower()) and "center" in x.lower()
+]
+x_y_z_organoid_bbox_colnames = [
+    x
+    for x in organoid_profile_df.columns
+    if ("area" in x.lower() or "volumesizeshape" in x.lower())
+    and ("min" in x.lower() or "max" in x.lower())
+]
+
+# In[ ]:
+
+
+results = []
+
+# get the organoid id and the single-cells for each
+
+organoid_ids = organoid_profile_df["object_id"]
+
+# organoid_id = organoid_ids[0]
+
+for organoid_id in organoid_ids:
+    organoid_centroid = (
+        organoid_profile_df.loc[
+            organoid_profile_df["object_id"] == organoid_id,
+            x_y_z_organoid_centroid_colnames,
+        ]
+        .apply(pd.to_numeric, errors="coerce")
+        .iloc[0]
+        .to_numpy(dtype=float)
+    )
+    organoid_bbox = organoid_profile_df.loc[
+        organoid_profile_df["object_id"] == organoid_id, x_y_z_organoid_bbox_colnames
+    ].values[0]
+    single_cells_in_organoid = sc_profile_df[
+        sc_profile_df["ParentOrganoid"] == organoid_id
+    ]
+    if single_cells_in_organoid.empty:
+        print(f"No single cells assigned to organoid {organoid_id}")
+        continue
+
+    single_cells_centroids = (
+        single_cells_in_organoid[x_y_z_sc_colnames]
+        .apply(pd.to_numeric, errors="coerce")
+        .to_numpy(dtype=float)
+    )
+
+    valid_rows = ~pd.isna(single_cells_centroids).any(axis=1)
+    single_cells_centroids = single_cells_centroids[valid_rows]
+    single_cells_in_organoid = single_cells_in_organoid.loc[valid_rows]
+
+    if single_cells_centroids.shape[0] == 0:
+        continue
+
+    # convert to a dict with the key being the object_id
+    # rename the centroids to z,y.x
+    # x_y_z_sc_colnames is alphabetically sorted: [CenterX, CenterY, CenterZ]
+    # so index [0]=X, [1]=Y, [2]=Z. The dict remaps them to named z/y/x keys.
+    single_cells_centroids_dict = {
+        "object_id": single_cells_in_organoid["object_id"].to_numpy(),
+        "z": single_cells_in_organoid[x_y_z_sc_colnames[2]].to_numpy(dtype=float),
+        "y": single_cells_in_organoid[x_y_z_sc_colnames[1]].to_numpy(dtype=float),
+        "x": single_cells_in_organoid[x_y_z_sc_colnames[0]].to_numpy(dtype=float),
+    }
+
+    euclidean_distance = euclidean_distance_from_centroid(
+        single_cells_centroids, organoid_centroid
+    )
+    mahalanobis_distance = mahalanobis_distance_from_centroid(
+        single_cells_centroids, organoid_centroid
+    )
+    shell_classification, centroid = classify_cells_into_shells(
+        coords=single_cells_centroids_dict,
+        n_shells=4,
+        method="mahalanobis",
+        min_cells_per_shell=3,
+        centroid=organoid_centroid,
+    )
+
+    shell_classification_df = pd.DataFrame(shell_classification)
+    shell_classification_df["ParentOrganoid"] = organoid_id
+    results.append(shell_classification_df)
+
+# In[ ]:
+
+
+# Concatenate per-organoid shell results and rename columns to standard feature name format.
+# Added columns (under Nuclei_NoChannel_Neighbors_*):
+#   ShellAssignments            — shell index (1=innermost, N=outermost) for each cell
+#   DistancesFromCenter         — Mahalanobis distance from organoid centroid
+#   DistancesFromExterior       — distance from the outermost shell boundary
+#   NormalizedDistancesFromCenter — DistancesFromCenter normalized to [0, 1]
+#   ShellsUsed                  — total number of shells actually assigned (may be < 4
+#                                 if too few cells to fill all shells)
+if results:
+    df = pd.concat([pd.DataFrame(r) for r in results], ignore_index=True)
+
+else:
+    df = pd.DataFrame(columns=["object_id", "ParentOrganoid"])
+
+# rename the columns
+
+df.rename(
+    columns={
+        col: format_morphology_feature_name(
+            compartment="Nuclei",
+            feature_type="Neighbors",
+            channel="NoChannel",
+            measurement=col,
+        )
+        for col in df.columns
+        if col not in ["object_id", "ParentOrganoid"]
+    },
+    inplace=True,
+)
+
+# In[ ]:
+
+
+# concat the shell classification with the single cell profile df to get the full single cell profile with the shell classification and the parent organoid id
+sc_profile_with_shells_df = pd.merge(
+    sc_profile_df,
+    df,
+    left_on=["object_id", "ParentOrganoid"],
+    right_on=["object_id", "ParentOrganoid"],
+    how="left",
+)
+
+
+# ### Save the profiles
+
+# In[ ]:
+
+
+organoid_profile_df.to_parquet(organoid_profile_handcrafted_output_path, index=False)
+organoid_profile_df.head()
+
+# In[ ]:
+
+
+sc_profile_with_shells_df.to_parquet(sc_profile_handcrafted_output_path, index=False)
+sc_profile_with_shells_df.head()
